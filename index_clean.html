@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Smart Invoice Reader</title>
+    <!-- Favicon to prevent 404 errors in production logs -->
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🧾</text></svg>">
+    <!-- React & ReactDOM (Production Versions) -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <!-- Babel for JSX (Standalone for browser compilation) -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <!-- Tailwind CSS (CDN for zero-build styling) -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Tesseract.js (OCR Engine) -->
+    <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+    <!-- PDF.js (PDF Rendering) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&display=swap');
+        body { font-family: 'Inter', sans-serif; background-color: #f3f4f6; }
+        .glass-panel {
+            background: rgba(255, 255, 255, 0.95);
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            box-shadow: 0 8px 32px 0 rgba(31, 38, 135, 0.07);
+        }
+        /* Custom scrollbar for raw text area */
+        .custom-scroll::-webkit-scrollbar { width: 6px; }
+        .custom-scroll::-webkit-scrollbar-track { background: #f1f1f1; }
+        .custom-scroll::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+        .custom-scroll::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+        // --- PDF.js Worker Configuration ---
+        // Ensure this version matches the script tag version above
+        pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+        // --- Helper: Parse Data from Raw Text ---
+        // This is the "brain" that looks for specific patterns in the messy OCR text
+        const parseInvoiceData = (text) => {
+            const cleanText = text.replace(/\n/g, ' '); // Flatten for easier regex
+            // 1. Business ID (Y-tunnus) - Format: 7 digits, hyphen, 1 digit
+            const businessIdRegex = /\b\d{7}-\d\b/g;
+            const businessIdMatch = text.match(businessIdRegex);
+            // 2. Dates - Formats: DD.MM.YYYY, YYYY-MM-DD, DD/MM/YYYY
+            const dateRegex = /\b(\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{4}[./-]\d{1,2}[./-]\d{1,2})\b/g;
+            const dateMatches = text.match(dateRegex);
+            // We usually want the "Invoice Date", often the first date found, or look for keywords
+            let bestDate = dateMatches ? dateMatches[0] : null;
+            // 3. Amounts - Looking for patterns like 100,00 or 1.000,00
+            // We look for the largest number assuming it's the total
+            const amountRegex = /[\d.,]+[.,]\d{2}\b/g; 
+            const numbersFound = text.match(amountRegex) || [];
+            let maxAmount = 0;
+            let bestAmountStr = "";
+            numbersFound.forEach(numStr => {
+                // Normalize to standard float (replace , with . if needed based on context)
+                // This is a naive cleaner for demo purposes
+                let cleanNum = numStr.replace(/,/g, '.'); 
+                // Handle European format 1.200,50 -> 1200.50
+                if ((numStr.match(/\./g) || []).length > 0 && (numStr.match(/,/g) || []).length > 0) {
+                     cleanNum = numStr.replace(/\./g, '').replace(',', '.');
+                } else if (numStr.includes(',')) {
+                    cleanNum = numStr.replace(',', '.');
+                }
+                const val = parseFloat(cleanNum);
+                if (!isNaN(val) && val > maxAmount) {
+                    maxAmount = val;
+                    bestAmountStr = numStr;
+                }
+            });
+            // 4. VAT/ALV keywords
+            const vatKeywords = ['ALV', 'Moms', 'VAT', 'Verollinen'];
+            let foundVat = "0%";
+            // Simple check for common rates
+            if (text.includes('24%') || text.includes('24 %')) foundVat = "24%";
+            else if (text.includes('25.5%') || text.includes('25.5 %')) foundVat = "25.5%"; // New Fin rate
+            else if (text.includes('10%')) foundVat = "10%";
+            else if (text.includes('14%')) foundVat = "14%";
+            // 5. Merchant Name (Hardest part in OCR)
+            // Strategy: Take the first few non-empty lines that aren't dates or numbers
+            const lines = text.split('\n').filter(line => line.trim().length > 3);
+            let potentialMerchant = lines[0] || "Unknown Merchant";
+            return {
+                merchant: potentialMerchant.substring(0, 30), // Limit length
+                businessId: businessIdMatch ? businessIdMatch[0] : "Not found",
+                date: bestDate || "Not found",
+                total: bestAmountStr || "0.00",
+                vat: foundVat
+            };
+        };
+        const App = () => {
+            const [view, setView] = useState('user'); // 'user' or 'admin'
+            const [file, setFile] = useState(null);
+            const [previewUrl, setPreviewUrl] = useState(null);
+            const [status, setStatus] = useState('idle'); // idle, processing, success, error
+            const [progress, setProgress] = useState(0);
+            const [statusMessage, setStatusMessage] = useState('');
+            const [result, setResult] = useState(null);
+            const [rawText, setRawText] = useState('');
+            // Clean up object URLs to avoid memory leaks
+            useEffect(() => {
+                return () => {
+                    if (previewUrl) URL.revokeObjectURL(previewUrl);
+                }
+            }, [previewUrl]);
+            const handleFileChange = async (e) => {
+                const selectedFile = e.target.files[0];
+                if (!selectedFile) return;
+                setFile(selectedFile);
+                setStatus('idle');
+                setResult(null);
+                setRawText('');
+                // Create preview
+                if (selectedFile.type === 'application/pdf') {
+                    // For PDF, we just show a generic icon initially, actual rendering happens during process
+                    setPreviewUrl(null); 
+                } else {
+                    setPreviewUrl(URL.createObjectURL(selectedFile));
+                }
+            };
+            const processInvoice = async () => {
+                if (!file) return;
+                setStatus('processing');
+                setProgress(10);
+                setStatusMessage('Initializing engine...');
+                try {
+                    let imageToScan = file;
+                    // Step 1: Handle PDF conversion if necessary
+                    if (file.type === 'application/pdf') {
+                        setStatusMessage('Converting PDF to image...');
+                        const arrayBuffer = await file.arrayBuffer();
+                        const pdf = await pdfjsLib.getDocument(arrayBuffer).promise;
+                        const page = await pdf.getPage(1); // Only scan first page
+                        const viewport = page.getViewport({ scale: 2.0 }); // High scale for better OCR
+                        const canvas = document.createElement('canvas');
+                        const context = canvas.getContext('2d');
+                        canvas.height = viewport.height;
+                        canvas.width = viewport.width;
+                        await page.render({ canvasContext: context, viewport: viewport }).promise;
+                        // Convert canvas to blob
+                        const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+                        imageToScan = blob;
+                        setPreviewUrl(URL.createObjectURL(blob)); // Show the rendered page
+                    }
+                    // Step 2: Run Tesseract OCR
+                    setStatusMessage('Scanning text (this takes a moment)...');
+                    setProgress(30);
+                    const worker = await Tesseract.createWorker({
+                        logger: m => {
+                            if(m.status === 'recognizing text') {
+                                setProgress(30 + (m.progress * 70));
+                            }
+                        }
+                    });
+                    // Fin = Finnish (includes Y-tunnus logic better), Eng = English
+                    await worker.loadLanguage('fin+eng'); 
+                    await worker.initialize('fin+eng');
+                    const { data: { text } } = await worker.recognize(imageToScan);
+                    await worker.terminate();
+                    setRawText(text);
+                    // Step 3: Extract Data
+                    const extracted = parseInvoiceData(text);
+                    setResult(extracted);
+                    setStatus('success');
+                } catch (err) {
+                    console.error(err);
+                    setStatus('error');
+                    setStatusMessage('Failed to read file. Please try a clearer image.');
+                }
+            };
+            const reset = () => {
+                setFile(null);
+                setPreviewUrl(null);
+                setStatus('idle');
+                setResult(null);
+                setRawText('');
+            };
+            const saveInvoice = () => {
+                alert("Invoice saved to local session! (Admin view updated)");
+                reset();
+            }
+            // --- Components ---
+            const UploadArea = () => (
+                <div className="relative border-2 border-dashed border-gray-300 rounded-xl p-10 text-center hover:bg-gray-50 transition-colors cursor-pointer group">
+                    <input 
+                        type="file" 
+                        accept="image/png, image/jpeg, application/pdf"
+                        onChange={handleFileChange}
+                        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                    />
+                    <div className="flex flex-col items-center justify-center space-y-4">
+                        <div className="p-4 bg-blue-50 text-blue-600 rounded-full group-hover:scale-110 transition-transform">
+                            <i data-lucide="upload-cloud" className="w-8 h-8"></i>
+                        </div>
+                        <div>
+                            <p className="text-lg font-medium text-gray-700">Click to upload invoice</p>
+                            <p className="text-sm text-gray-400 mt-1">PDF, PNG, or JPEG</p>
+                        </div>
+                    </div>
+                </div>
+            );
+            const ProcessingView = () => (
+                <div className="py-12 flex flex-col items-center justify-center animate-pulse">
+                    <div className="w-16 h-16 border-4 border-blue-200 border-t-blue-600 rounded-full animate-spin mb-6"></div>
+                    <h3 className="text-lg font-semibold text-gray-700">{statusMessage}</h3>
+                    <div className="w-64 h-2 bg-gray-200 rounded-full mt-4 overflow-hidden">
+                        <div 
+                            className="h-full bg-blue-600 transition-all duration-300" 
+                            style={{ width: `${progress}%` }}
+                        ></div>
+                    </div>
+                </div>
+            );
+            const ResultCard = ({ label, value, icon }) => (
+                <div className="bg-white p-4 rounded-lg border border-gray-100 shadow-sm flex items-start space-x-3">
+                    <div className="p-2 bg-gray-50 rounded-md text-gray-500">
+                        <i data-lucide={icon} className="w-5 h-5"></i>
+                    </div>
+                    <div className="flex-1">
+                        <p className="text-xs font-medium text-gray-400 uppercase tracking-wider">{label}</p>
+                        <input 
+                            type="text" 
+                            defaultValue={value} 
+                            className="w-full font-semibold text-gray-800 bg-transparent border-none focus:ring-0 p-0 text-lg"
+                        />
+                    </div>
+                </div>
+            );
+            const ResultsView = () => (
+                <div className="space-y-6">
+                    <div className="flex items-center justify-between mb-2">
+                        <h2 className="text-xl font-bold text-gray-800">Extracted Data</h2>
+                        <span className="px-3 py-1 bg-green-100 text-green-700 text-xs font-bold rounded-full uppercase">Success</span>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <ResultCard label="Merchant Name" value={result.merchant} icon="store" />
+                        <ResultCard label="Business ID (Y-tunnus)" value={result.businessId} icon="briefcase" />
+                        <ResultCard label="Date" value={result.date} icon="calendar" />
+                        <ResultCard label="VAT Rate" value={result.vat} icon="percent" />
+                        <div className="md:col-span-2">
+                            <ResultCard label="Total Amount" value={result.total} icon="coins" />
+                        </div>
+                    </div>
+                    <div className="mt-6 flex space-x-3">
+                        <button 
+                            onClick={saveInvoice}
+                            className="flex-1 bg-blue-600 hover:bg-blue-700 text-white font-semibold py-3 px-6 rounded-lg transition shadow-lg hover:shadow-xl flex justify-center items-center space-x-2"
+                        >
+                            <i data-lucide="check" className="w-5 h-5"></i>
+                            <span>Approve & Save</span>
+                        </button>
+                        <button 
+                            onClick={reset}
+                            className="px-6 py-3 border border-gray-300 text-gray-600 font-semibold rounded-lg hover:bg-gray-50"
+                        >
+                            Cancel
+                        </button>
+                    </div>
+                    {/* Debug View for Transparency */}
+                    <div className="mt-8 pt-6 border-t border-gray-200">
+                        <details className="text-sm text-gray-500">
+                            <summary className="cursor-pointer hover:text-gray-700">View Raw OCR Text</summary>
+                            <div className="mt-2 p-3 bg-gray-100 rounded-md font-mono text-xs h-32 overflow-y-auto custom-scroll whitespace-pre-wrap">
+                                {rawText}
+                            </div>
+                        </details>
+                    </div>
+                </div>
+            );
+            // Trigger Lucide icons after render
+            useEffect(() => {
+                if (window.lucide) {
+                    window.lucide.createIcons();
+                }
+            });
+            return (
+                <div className="min-h-screen flex flex-col">
+                    {/* Header */}
+                    <header className="bg-white border-b border-gray-200 sticky top-0 z-50">
+                        <div className="max-w-3xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
+                            <div className="flex items-center space-x-2">
+                                <div className="bg-blue-600 text-white p-1.5 rounded-lg">
+                                    <i data-lucide="scan-line" className="w-6 h-6"></i>
+                                </div>
+                                <span className="text-xl font-bold text-gray-900 tracking-tight">Invoicer<span className="text-blue-600">AI</span></span>
+                            </div>
+                            <nav className="flex space-x-4">
+                                <button 
+                                    onClick={() => setView('user')}
+                                    className={`text-sm font-medium ${view === 'user' ? 'text-blue-600' : 'text-gray-500'}`}
+                                >
+                                    Scan
+                                </button>
+                                <button 
+                                    onClick={() => setView('admin')}
+                                    className={`text-sm font-medium ${view === 'admin' ? 'text-blue-600' : 'text-gray-500'}`}
+                                >
+                                    Admin
+                                </button>
+                            </nav>
+                        </div>
+                    </header>
+                    {/* Main Content */}
+                    <main className="flex-1 max-w-3xl mx-auto w-full p-4 sm:p-8">
+                        {view === 'user' && (
+                            <div className="space-y-8">
+                                <div className="text-center space-y-2">
+                                    <h1 className="text-3xl font-bold text-gray-900">Upload your Invoice</h1>
+                                    <p className="text-gray-500">We'll automatically extract the details for you.</p>
+                                </div>
+                                <div className="glass-panel p-6 sm:p-8 rounded-2xl shadow-xl">
+                                    {/* State: IDLE */}
+                                    {status === 'idle' && !file && (
+                                        <UploadArea />
+                                    )}
+                                    {/* State: PREVIEW & ACTION */}
+                                    {status === 'idle' && file && (
+                                        <div className="space-y-6">
+                                            <div className="flex items-center justify-between">
+                                                <div className="flex items-center space-x-3">
+                                                    <div className="p-2 bg-gray-100 rounded">
+                                                        {file.type === 'application/pdf' ? (
+                                                            <i data-lucide="file-text" className="w-6 h-6 text-red-500"></i>
+                                                        ) : (
+                                                            <i data-lucide="image" className="w-6 h-6 text-blue-500"></i>
+                                                        )}
+                                                    </div>
+                                                    <div>
+                                                        <p className="font-medium text-gray-900">{file.name}</p>
+                                                        <p className="text-xs text-gray-500">{(file.size / 1024).toFixed(0)} KB</p>
+                                                    </div>
+                                                </div>
+                                                <button onClick={reset} className="text-gray-400 hover:text-red-500">
+                                                    <i data-lucide="x" className="w-5 h-5"></i>
+                                                </button>
+                                            </div>
+                                            {previewUrl && file.type !== 'application/pdf' && (
+                                                <div className="relative h-64 w-full bg-gray-100 rounded-lg overflow-hidden border border-gray-200">
+                                                    <img src={previewUrl} className="w-full h-full object-contain" alt="Invoice Preview" />
+                                                </div>
+                                            )}
+                                            <button 
+                                                onClick={processInvoice}
+                                                className="w-full bg-black hover:bg-gray-800 text-white text-lg font-medium py-4 rounded-xl shadow-lg transition-transform hover:scale-[1.01] flex justify-center items-center space-x-2"
+                                            >
+                                                <i data-lucide="sparkles" className="w-5 h-5"></i>
+                                                <span>Analyze Invoice</span>
+                                            </button>
+                                        </div>
+                                    )}
+                                    {/* State: PROCESSING */}
+                                    {status === 'processing' && <ProcessingView />}
+                                    {/* State: SUCCESS */}
+                                    {status === 'success' && (
+                                        <div className="grid md:grid-cols-2 gap-8">
+                                            {/* Left: Preview */}
+                                            <div className="hidden md:block border-r border-gray-200 pr-8">
+                                                <h4 className="text-sm font-semibold text-gray-500 mb-3">Original Document</h4>
+                                                <div className="h-96 bg-gray-100 rounded-lg border border-gray-200 overflow-hidden flex items-center justify-center">
+                                                     <img src={previewUrl} className="max-w-full max-h-full object-contain" alt="Scanned Result" />
+                                                </div>
+                                            </div>
+                                            {/* Right: Data */}
+                                            <div>
+                                                <ResultsView />
+                                            </div>
+                                        </div>
+                                    )}
+                                    {/* State: ERROR */}
+                                    {status === 'error' && (
+                                        <div className="text-center py-8">
+                                            <div className="inline-flex p-3 bg-red-100 text-red-600 rounded-full mb-4">
+                                                <i data-lucide="alert-triangle" className="w-8 h-8"></i>
+                                            </div>
+                                            <h3 className="text-lg font-bold text-gray-900 mb-2">Scan Failed</h3>
+                                            <p className="text-gray-500 mb-6">{statusMessage}</p>
+                                            <button onClick={reset} className="text-blue-600 font-medium hover:underline">Try another file</button>
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+                        )}
+                        {view === 'admin' && (
+                            <div className="space-y-6">
+                                <h2 className="text-2xl font-bold text-gray-900">Admin Dashboard</h2>
+                                <div className="bg-white border border-gray-200 rounded-xl shadow-sm overflow-hidden">
+                                    <div className="p-6 border-b border-gray-100 flex justify-between items-center">
+                                        <h3 className="font-semibold text-gray-700">Recent Invoices</h3>
+                                        <span className="text-xs bg-gray-100 text-gray-600 px-2 py-1 rounded">Placeholder View</span>
+                                    </div>
+                                    <table className="w-full text-sm text-left">
+                                        <thead className="bg-gray-50 text-gray-500">
+                                            <tr>
+                                                <th className="px-6 py-3 font-medium">Date</th>
+                                                <th className="px-6 py-3 font-medium">Merchant</th>
+                                                <th className="px-6 py-3 font-medium">Status</th>
+                                                <th className="px-6 py-3 font-medium text-right">Amount</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-gray-100">
+                                            <tr>
+                                                <td className="px-6 py-4 text-gray-600">2023-10-24</td>
+                                                <td className="px-6 py-4 font-medium text-gray-900">Elisa Oyj</td>
+                                                <td className="px-6 py-4"><span className="px-2 py-0.5 bg-green-100 text-green-700 rounded-full text-xs">Approved</span></td>
+                                                <td className="px-6 py-4 text-right">€49.90</td>
+                                            </tr>
+                                            <tr>
+                                                <td className="px-6 py-4 text-gray-600">2023-10-22</td>
+                                                <td className="px-6 py-4 font-medium text-gray-900">K-Citymarket</td>
+                                                <td className="px-6 py-4"><span className="px-2 py-0.5 bg-yellow-100 text-yellow-700 rounded-full text-xs">Pending</span></td>
+                                                <td className="px-6 py-4 text-right">€124.50</td>
+                                            </tr>
+                                            <tr>
+                                                <td className="px-6 py-4 text-gray-600">2023-10-20</td>
+                                                <td className="px-6 py-4 font-medium text-gray-900">Bilkema</td>
+                                                <td className="px-6 py-4"><span className="px-2 py-0.5 bg-green-100 text-green-700 rounded-full text-xs">Approved</span></td>
+                                                <td className="px-6 py-4 text-right">€12.90</td>
+                                            </tr>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        )}
+                    </main>
+                </div>
+            );
+        };
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
